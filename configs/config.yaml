@@ -1,0 +1,140 @@
+# ==============================================================================
+# Baron — Federated Edge Video Anomaly Detection Configuration
+# All hyperparameters, thresholds, and paths in one place.
+# ==============================================================================
+
+project:
+  name: "Baron"
+  seed: 42
+  device: "auto" # "auto", "cpu", "cuda"
+
+paths:
+  data_dir: "data"
+  ucsd_ped2_dir: "data/ucsd_ped2"
+  shanghaitech_dir: "data/shanghaitech"
+  artifacts_dir: "artifacts"
+  checkpoints_dir: "artifacts/checkpoints"
+  onnx_dir: "artifacts/onnx"
+  certs_dir: "artifacts/certs"
+  results_dir: "artifacts/results"
+  plots_dir: "artifacts/plots"
+  sqlite_db: "artifacts/alerts.db"
+
+capture:
+  camera_index: 0
+  width: 128
+  height: 128
+  fps: 15
+  grayscale: true
+  brightness_norm: "minmax" # "minmax", "clahe", or "frame_norm" (diurnal lighting mitigation)
+  normalize_range: [0.0, 1.0] # [0.0, 1.0] min-max scaling from uint8
+  diff_mode: "abs_prev" # "abs_prev" = |I_t - I_{t-1}|
+  diff_clip_threshold: 0.0 # Optional noise floor in [0, 1]; 0.0 disables clipping
+  temporal_stride: 1
+  buffer_size: 32
+
+model:
+  in_channels: 2 # Channel 0: grayscale frame I_t, Channel 1: frame diff |I_t - I_{t-1}|
+  input_size: [128, 128]
+  latent_dim: 128
+  base_channels: 16 # Compact edge CAE (~3.5 MB, under 4 MB target): 16 -> 32 -> 64 -> 128
+  dropout: 0.0
+  loss: "mse" # "mse" or "l1_mse"
+  onnx_opset: 17
+  onnx_filename: "baron_cae.onnx"
+  onnx_dynamic_batch: true
+
+scorer:
+  patch_size: 16 # 16x16 spatial patches over 128x128 error map
+  patch_stride: 8 # Overlapping 50% stride (15x15 = 225 patches)
+  aggregation: "max" # "max" (worst-patch), "topk_mean", or "mean"
+  topk: 5
+  channel_weights: [0.5, 0.5] # Weight for [appearance_error, motion_diff_error]
+  # Per-node percentile calibration & M-of-N temporal smoothing (Criterion 3)
+  threshold_percentile: 99.0 # Calibrated on normal validation frames per node
+  fallback_threshold: 0.045 # Used before calibration or if no normal val frames exist
+  temporal_window_size: 10 # N frames in sliding window
+  temporal_min_exceedances: 8 # M of N frames >= threshold (starting rule: 8 of 10)
+  smoothing_ema_alpha: 0.0 # Optional EMA smoothing (0.0 = raw score vs per-node threshold)
+
+training:
+  batch_size: 32
+  epochs: 15
+  fine_tune_epochs: 3 # Local fine-tuning epochs after FedAvg (E1)
+  learning_rate: 1.0e-3
+  fine_tune_lr: 5.0e-4
+  weight_decay: 1.0e-5
+  optimizer: "adam"
+  scheduler: "cosine"
+  num_workers: 0
+  val_split: 0.15
+  early_stopping_patience: 5
+
+federated:
+  num_rounds: 10
+  num_clients: 3 # Minimum 3 edge camera nodes (Criterion 2)
+  fraction_fit: 1.0
+  fraction_evaluate: 1.0
+  min_fit_clients: 3
+  min_evaluate_clients: 3
+  min_available_clients: 3
+  local_epochs: 2
+  strategy: "fedavg" # "fedavg", "fedprox", or "fedavg_ft"
+  proximal_mu: 0.01 # Used when strategy == "fedprox"
+  partitioning: "by_scene" # "iid", "by_scene", or "dirichlet"
+  dirichlet_alpha: 0.5
+  superlink_address: "127.0.0.1:9092"
+  tls:
+    enabled: true
+    ca_cert: "artifacts/certs/ca.crt"
+    server_cert: "artifacts/certs/server.crt"
+    server_key: "artifacts/certs/server.key"
+  client_resources:
+    num_cpus: 2
+    num_gpus: 0.0
+
+alerts:
+  mqtt:
+    broker_host: "localhost"
+    broker_port: 8883 # 8883 for Mosquitto TLS (1883 for plain local testing)
+    tls_enabled: true
+    ca_cert: "artifacts/certs/ca.crt"
+    keepalive: 60
+    topic_prefix: "baron/alerts"
+    qos: 1
+    retain: false
+    client_id_prefix: "baron-edge"
+    username: null
+    password: null
+    cooldown_seconds: 5.0
+  ingestion:
+    batch_commit_size: 1
+    max_queue_size: 1024
+  sqlite:
+    db_path: "artifacts/alerts.db"
+    wal_mode: true
+    retention_days: 30
+
+dashboard:
+  title: "Baron — Edge Anomaly Detection"
+  refresh_interval_seconds: 2
+  max_recent_alerts: 100
+  score_history_points: 300
+  default_camera_id: "cam-01"
+
+experiments:
+  synthetic_fallback: true # Generate deterministic synthetic clips if datasets are absent
+  synthetic_train_frames: 240
+  synthetic_test_frames: 160
+  e1_epochs: 10
+  e1_fl_rounds: 6
+  e1_fine_tune_epochs: 3
+  e3_rounds: 6
+  e3_shanghaitech_scenes: 13
+  e4_max_epochs: 15
+  e5_bitrates_bps: [2000000, 200000] # 2 Mbps and 200 kbps video streaming baselines
+  e5_duration_seconds: 86400 # 24-hour operational day comparison
+  e5_fl_rounds: 50 # 50 federated rounds/day illustration
+  e6_benchmark_runs: 60
+  e6_warmup_runs: 10
+  e6_num_events: 40
